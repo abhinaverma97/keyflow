@@ -38,8 +38,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WH_MOUSE_LL, WINDOWPOS, WM_APP, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN,
     WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST,
     WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETICON, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER,
-    WM_WINDOWPOSCHANGING, WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP, WS_VISIBLE,
+    WM_WINDOWPOSCHANGING, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_VISIBLE,
 };
 
 use config::AppConfig;
@@ -79,6 +79,8 @@ struct AppState {
     renderer: Option<Renderer>,
     active_typing: bool,
     in_menu: bool,
+    needs_redraw: bool,
+    animating: bool,
     kb_hook: Option<HHOOK>,
     mouse_hook: Option<HHOOK>,
     last_tick: Instant,
@@ -115,7 +117,7 @@ fn main() {
         let screen_w = GetSystemMetrics(SM_CXSCREEN);
         let screen_h = GetSystemMetrics(SM_CYSCREEN);
 
-        let mut ex_style = WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP;
+        let mut ex_style = WS_EX_TOOLWINDOW | WS_EX_LAYERED;
         if config.always_on_top {
             ex_style |= WS_EX_TOPMOST;
         }
@@ -134,6 +136,8 @@ fn main() {
             renderer: None,
             active_typing: false,
             in_menu: false,
+            needs_redraw: true,
+            animating: true,
             kb_hook: None,
             mouse_hook: None,
             last_tick: Instant::now(),
@@ -509,6 +513,7 @@ unsafe fn show_context_menu(hwnd: HWND, state: &mut AppState) {
             MENU_TOGGLE_BLUR => {
                 state.config.blur_enabled = !state.config.blur_enabled;
                 state.config.save();
+                state.needs_redraw = true;
             }
             MENU_TOGGLE_TOPMOST => {
                 state.config.always_on_top = !state.config.always_on_top;
@@ -518,6 +523,7 @@ unsafe fn show_context_menu(hwnd: HWND, state: &mut AppState) {
             MENU_RESTART_STORY => {
                 state.engine.restart_story();
                 sync_target_char(&state.engine);
+                state.needs_redraw = true;
             }
             MENU_QUIT => {
                 let _ = DestroyWindow(hwnd);
@@ -547,7 +553,8 @@ unsafe extern "system" fn wnd_proc(
                 let w = (rc.right - rc.left).max(1) as u32;
                 let h = (rc.bottom - rc.top).max(1) as u32;
 
-                if let Ok(r) = Renderer::new(hwnd, w, h, dpi, state.config.font_size) {
+                if let Ok(mut r) = Renderer::new(hwnd, w, h, dpi, state.config.font_size) {
+                    let _ = r.render(hwnd, &mut state.engine, &state.config);
                     state.renderer = Some(r);
                 }
 
@@ -597,6 +604,7 @@ unsafe extern "system" fn wnd_proc(
                     let dpi = if dpi > 0.0 { dpi } else { 96.0 };
                     if let Some(ref mut r) = state.renderer {
                         let _ = r.resize(hwnd, dpi);
+                        state.needs_redraw = true;
                     }
                 }
                 LRESULT(0)
@@ -626,8 +634,14 @@ unsafe extern "system" fn wnd_proc(
                             state.engine.on_char(ch);
                             sync_target_char(&state.engine);
                         }
+                        state.needs_redraw = true;
+                        if !state.animating {
+                            state.animating = true;
+                            state.last_tick = Instant::now();
+                            SetTimer(hwnd, TIMER_FRAME, 16, None);
+                        }
                         if let Some(ref mut r) = state.renderer {
-                            let _ = r.render(&mut state.engine, &state.config);
+                            let _ = r.render(hwnd, &mut state.engine, &state.config);
                         }
                     }
                 }
@@ -639,6 +653,11 @@ unsafe extern "system" fn wnd_proc(
                     let state = &mut *ptr;
                     state.engine.on_backspace();
                     sync_target_char(&state.engine);
+                    state.needs_redraw = true;
+                    if !state.animating {
+                        state.animating = true;
+                        SetTimer(hwnd, TIMER_FRAME, 16, None);
+                    }
                 }
                 LRESULT(0)
             }
@@ -648,6 +667,11 @@ unsafe extern "system" fn wnd_proc(
                     let state = &mut *ptr;
                     state.engine.on_ctrl_backspace();
                     sync_target_char(&state.engine);
+                    state.needs_redraw = true;
+                    if !state.animating {
+                        state.animating = true;
+                        SetTimer(hwnd, TIMER_FRAME, 16, None);
+                    }
                 }
                 LRESULT(0)
             }
@@ -666,6 +690,11 @@ unsafe extern "system" fn wnd_proc(
                     let state = &mut *ptr;
                     state.engine.restart_story();
                     sync_target_char(&state.engine);
+                    state.needs_redraw = true;
+                    if !state.animating {
+                        state.animating = true;
+                        SetTimer(hwnd, TIMER_FRAME, 16, None);
+                    }
                 }
                 LRESULT(0)
             }
@@ -675,6 +704,7 @@ unsafe extern "system" fn wnd_proc(
                     let state = &mut *ptr;
                     state.config.blur_enabled = !state.config.blur_enabled;
                     state.config.save();
+                    state.needs_redraw = true;
                 }
                 LRESULT(0)
             }
@@ -754,6 +784,7 @@ unsafe extern "system" fn wnd_proc(
                             state.config.save();
                             if let Some(ref mut r) = state.renderer {
                                 r.refresh_backdrop(hwnd);
+                                state.needs_redraw = true;
                             }
                         }
                     }
@@ -821,6 +852,10 @@ unsafe extern "system" fn wnd_proc(
                             apply_z_order(hwnd, state.config.always_on_top);
                         }
                         state.config.save();
+                        state.needs_redraw = true;
+                        if let Some(ref mut r) = state.renderer {
+                            let _ = r.render(hwnd, &mut state.engine, &state.config);
+                        }
                     }
                 }
                 LRESULT(0)
@@ -856,16 +891,28 @@ unsafe extern "system" fn wnd_proc(
                         let dt = now.duration_since(state.last_tick).as_secs_f32();
                         state.last_tick = now;
 
-                        if now.duration_since(state.last_backdrop_refresh).as_secs_f32() > 2.5 {
+                        if now.duration_since(state.last_backdrop_refresh).as_secs_f32() > 15.0 {
                             state.last_backdrop_refresh = now;
                             if let Some(ref mut r) = state.renderer {
                                 r.refresh_backdrop(hwnd);
+                                state.needs_redraw = true;
                             }
                         }
 
-                        state.engine.tick(dt);
-                        if let Some(ref mut r) = state.renderer {
-                            let _ = r.render(&mut state.engine, &state.config);
+                        let still_anim = state.engine.tick(dt) || state.engine.display_wpm > 0.1;
+                        if still_anim || state.needs_redraw {
+                            state.needs_redraw = false;
+                            if let Some(ref mut r) = state.renderer {
+                                let _ = r.render(hwnd, &mut state.engine, &state.config);
+                            }
+                        }
+
+                        if still_anim && !state.animating {
+                            state.animating = true;
+                            SetTimer(hwnd, TIMER_FRAME, 16, None);
+                        } else if !still_anim && state.animating {
+                            state.animating = false;
+                            SetTimer(hwnd, TIMER_FRAME, 250, None);
                         }
                     }
                 }
